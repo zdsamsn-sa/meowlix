@@ -3,7 +3,6 @@
 """
 Meowlix FreeGP 自动登录 / 开机 / 续期扫描
 面板: https://freegp.meowlix.cc
-服务器: /server/1161ba23/overview
 """
 
 from __future__ import annotations
@@ -32,39 +31,21 @@ PROXY_SERVER = os.environ.get("PROXY_SERVER", "http://127.0.0.1:1081").strip()
 # ---------- JS ----------
 _EXPAND_JS = """
 (function() {
-    var ts = document.querySelector('input[name="cf-turnstile-response"]');
-    var roots = [];
-    if (ts) roots.push(ts);
-    document.querySelectorAll('.cf-turnstile, [data-sitekey]').forEach(function(n){ roots.push(n); });
-    roots.forEach(function(start){
-        var el = start;
-        for (var i = 0; i < 25; i++) {
-            if (!el) break;
-            try {
-                var s = window.getComputedStyle(el);
-                if (s.overflow === 'hidden' || s.overflowX === 'hidden' || s.overflowY === 'hidden')
-                    el.style.overflow = 'visible';
-                el.style.minWidth = 'max-content';
-                el.style.maxHeight = 'none';
-            } catch(e) {}
-            el = el.parentElement;
-        }
-    });
     document.querySelectorAll('iframe').forEach(function(f){
         if (f.src && f.src.indexOf('challenges.cloudflare.com') !== -1) {
-            f.style.width = '300px';
-            f.style.height = '70px';
-            f.style.minWidth = '300px';
-            f.style.minHeight = '65px';
-            f.style.visibility = 'visible';
-            f.style.opacity = '1';
-            f.style.pointerEvents = 'auto';
-            f.style.zIndex = '2147483647';
-            try {
-                var p = f.parentElement;
-                if (p) { p.style.overflow = 'visible'; p.style.zIndex = '2147483646'; }
-            } catch(e) {}
+            f.style.cssText += ';width:300px!important;height:70px!important;min-width:300px!important;min-height:65px!important;visibility:visible!important;opacity:1!important;pointer-events:auto!important;z-index:2147483647!important;position:relative!important;';
+            var p = f.parentElement;
+            for (var i = 0; i < 12 && p; i++) {
+                p.style.overflow = 'visible';
+                p.style.zIndex = '2147483646';
+                p = p.parentElement;
+            }
         }
+    });
+    document.querySelectorAll('.cf-turnstile, [data-sitekey]').forEach(function(el){
+        el.style.visibility = 'visible';
+        el.style.opacity = '1';
+        el.style.pointerEvents = 'auto';
     });
     return 'done';
 })()
@@ -76,7 +57,7 @@ _EXISTS_JS = """
     if (document.querySelector('.cf-turnstile, [data-sitekey]')) return true;
     var ifr = document.querySelectorAll('iframe');
     for (var i = 0; i < ifr.length; i++) {
-        if (ifr[i].src && ifr[i].src.indexOf('challenges.cloudflare.com') !== -1) return true;
+        if ((ifr[i].src || '').indexOf('challenges.cloudflare.com') !== -1) return true;
     }
     return false;
 })()
@@ -85,45 +66,43 @@ _EXISTS_JS = """
 _SOLVED_JS = """
 (function(){
     var i = document.querySelector('input[name="cf-turnstile-response"]');
-    if (i && i.value && i.value.length > 20) return true;
-    // 部分主题过盾后会给成功标记
-    if (document.querySelector('[data-state="success"], .cf-turnstile[data-state="success"]')) return true;
+    if (i && i.value && String(i.value).length > 20) return true;
     return false;
 })()
 """
 
-_CLICK_TARGET_JS = """
+# 返回所有可能点击目标（viewport 坐标）
+_TARGETS_JS = """
 (function(){
-    function rectOf(el){
+    var out = [];
+    function add(el, tag){
+        if (!el) return;
         var r = el.getBoundingClientRect();
-        if (r.width < 5 || r.height < 5) return null;
-        return {
-            x: Math.round(r.left + Math.min(28, r.width * 0.15)),
-            y: Math.round(r.top + r.height / 2),
+        if (r.width < 4 || r.height < 4) return;
+        if (r.bottom < 0 || r.top > (window.innerHeight||800)) return;
+        out.push({
+            tag: tag,
+            x: Math.round(r.left),
+            y: Math.round(r.top),
             w: Math.round(r.width),
-            h: Math.round(r.height)
-        };
+            h: Math.round(r.height),
+            cx: Math.round(r.left + r.width/2),
+            cy: Math.round(r.top + r.height/2)
+        });
     }
-    var f = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
-    if (f) {
-        var r = rectOf(f);
-        if (r) return r;
-    }
-    var box = document.querySelector('.cf-turnstile, [data-sitekey]');
-    if (box) {
-        var r2 = rectOf(box);
-        if (r2) return r2;
-    }
-    // 文案节点
-    var all = document.querySelectorAll('div, span, label');
-    for (var i = 0; i < all.length; i++) {
-        var t = (all[i].innerText || all[i].textContent || '').trim().toLowerCase();
-        if (t.indexOf('verify you are human') !== -1 || t === 'verify you are human') {
-            var r3 = rectOf(all[i]);
-            if (r3) return r3;
-        }
-    }
-    return null;
+    document.querySelectorAll('iframe').forEach(function(f, idx){
+        if ((f.src || '').indexOf('challenges.cloudflare.com') !== -1)
+            add(f, 'iframe'+idx);
+    });
+    document.querySelectorAll('.cf-turnstile, [data-sitekey]').forEach(function(el, idx){
+        add(el, 'widget'+idx);
+    });
+    document.querySelectorAll('div, span, label').forEach(function(el){
+        var t = (el.innerText || el.textContent || '').trim().toLowerCase();
+        if (t === 'verify you are human' || t.indexOf('verify you are human') === 0)
+            add(el, 'label');
+    });
+    return out;
 })()
 """
 
@@ -163,21 +142,14 @@ return (function(email, password) {
             if (t === 'text' || t === 'email' || t === '') { emailEl = el; break; }
         }
     }
-    if (!emailEl || !pwdEl) {
-        return { ok: false, email: !!emailEl, password: !!pwdEl };
-    }
+    if (!emailEl || !pwdEl) return { ok: false, email: !!emailEl, password: !!pwdEl };
     setVal(emailEl, email);
     setVal(pwdEl, password);
-    return {
-        ok: true,
-        filledEmail: String(emailEl.value || ''),
-        filledPwdLen: (password || '').length
-    };
+    return { ok: true, filledEmail: String(emailEl.value || ''), filledPwdLen: (password || '').length };
 })(arguments[0], arguments[1]);
 """
 
 
-# ---------- Telegram ----------
 def send_tg(icon: str, title: str, detail: str = "") -> None:
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         print("ℹ️ 未配置 TG，跳过推送")
@@ -188,12 +160,8 @@ def send_tg(icon: str, title: str, detail: str = "") -> None:
         n, d = EMAIL.split("@", 1)
         masked = f"{n[:2]}****{n[-2:]}@{d}" if len(n) > 4 else EMAIL
     text = (
-        f"🚀 Meowlix FreeGP 通知\n\n"
-        f"{icon} {title}\n"
-        f"👤 账户: {masked}\n"
-        f"🖥️ 服务器: {SERVER_ID}\n"
-        f"⏱️ 时间: {ts}\n"
-        f"{detail}"
+        f"🚀 Meowlix FreeGP 通知\n\n{icon} {title}\n"
+        f"👤 账户: {masked}\n🖥️ 服务器: {SERVER_ID}\n⏱️ 时间: {ts}\n{detail}"
     )
     try:
         r = requests.post(
@@ -235,16 +203,54 @@ def shot(sb, name: str, caption: str = "", push: bool = True) -> str:
 
 
 def _xdotool_click(x: int, y: int) -> None:
-    subprocess.run(
-        ["xdotool", "mousemove", "--sync", str(x), str(y)],
-        timeout=3,
-        stderr=subprocess.DEVNULL,
-    )
-    time.sleep(0.12)
-    subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
+    try:
+        # 先点一下窗口保证焦点
+        subprocess.run(
+            ["xdotool", "mousemove", "--sync", str(x), str(y)],
+            timeout=3,
+            stderr=subprocess.DEVNULL,
+        )
+        time.sleep(0.08)
+        subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        print(f"  xdotool 异常: {e}")
 
 
-# ---------- 填表 ----------
+def _cdp_click(sb, x: int, y: int) -> None:
+    """用 Chrome DevTools 协议发真实鼠标事件"""
+    try:
+        sb.driver.execute_cdp_cmd(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0},
+        )
+        time.sleep(0.05)
+        sb.driver.execute_cdp_cmd(
+            "Input.dispatchMouseEvent",
+            {
+                "type": "mousePressed",
+                "x": x,
+                "y": y,
+                "button": "left",
+                "buttons": 1,
+                "clickCount": 1,
+            },
+        )
+        time.sleep(0.05)
+        sb.driver.execute_cdp_cmd(
+            "Input.dispatchMouseEvent",
+            {
+                "type": "mouseReleased",
+                "x": x,
+                "y": y,
+                "button": "left",
+                "buttons": 0,
+                "clickCount": 1,
+            },
+        )
+    except Exception as e:
+        print(f"  CDP 点击异常: {e}")
+
+
 def fill_login_form(sb, email: str, password: str) -> bool:
     if not email or not password:
         print(f"❌ 环境变量为空 EMAIL={bool(email)} PASSWORD={bool(password)}")
@@ -256,7 +262,6 @@ def fill_login_form(sb, email: str, password: str) -> bool:
             fe = str(result.get("filledEmail") or "")
             if fe and fe not in ("undefined", "null"):
                 return True
-            print(f"⚠️ filledEmail 异常: {fe!r}")
     except Exception as e:
         print(f"⚠️ JS 填表: {e}")
 
@@ -297,7 +302,13 @@ def fill_login_form(sb, email: str, password: str) -> bool:
     return False
 
 
-# ---------- Turnstile（加强） ----------
+def _is_solved(sb) -> bool:
+    try:
+        return bool(sb.execute_script(_SOLVED_JS))
+    except Exception:
+        return False
+
+
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile...")
     time.sleep(2)
@@ -311,108 +322,98 @@ def handle_turnstile(sb) -> bool:
         print("ℹ️ 无 Turnstile 控件")
         return True
 
-    try:
-        if sb.execute_script(_SOLVED_JS):
-            print("✅ 已静默通过")
-            return True
-    except Exception:
-        pass
+    if _is_solved(sb):
+        print("✅ 已静默通过")
+        return True
 
-    # 展开 + 等 iframe
-    for _ in range(4):
+    for _ in range(5):
         try:
             sb.execute_script(_EXPAND_JS)
         except Exception:
             pass
-        time.sleep(0.5)
+        time.sleep(0.4)
 
-    for attempt in range(10):
-        try:
-            if sb.execute_script(_SOLVED_JS):
-                print(f"✅ Turnstile 通过（第 {attempt} 次后）")
-                return True
-        except Exception:
-            pass
+    for attempt in range(12):
+        if _is_solved(sb):
+            print(f"✅ Turnstile 通过（第 {attempt} 次前）")
+            return True
 
         print(f"🖱️ 第 {attempt + 1} 次尝试过盾...")
+        try:
+            sb.execute_script(_EXPAND_JS)
+        except Exception:
+            pass
+        time.sleep(0.3)
 
-        # 1) SeleniumBase 专用
+        # A. SeleniumBase
         try:
             sb.uc_gui_click_captcha()
             print("  · uc_gui_click_captcha 已调用")
         except Exception as e:
             print(f"  · uc_gui_click_captcha: {e}")
 
-        time.sleep(0.8)
+        time.sleep(1.0)
+        if _is_solved(sb):
+            print("✅ 通过（uc）")
+            return True
+
+        # B. 枚举目标 + 多点点击
+        targets = []
         try:
-            if sb.execute_script(_SOLVED_JS):
-                print(f"✅ Turnstile 通过（uc 后）")
+            targets = sb.execute_script(_TARGETS_JS) or []
+        except Exception as e:
+            print(f"  · 取目标失败: {e}")
+        print(f"  · 找到 {len(targets)} 个候选区域: {targets}")
+
+        click_points = []
+        for t in targets:
+            # 复选框一般在左侧
+            click_points.append((t["x"] + 15, t["cy"], t.get("tag", "")))
+            click_points.append((t["x"] + 25, t["cy"], t.get("tag", "")))
+            click_points.append((t["cx"], t["cy"], t.get("tag", "")))
+            click_points.append((t["x"] + 12, t["y"] + t["h"] // 2, t.get("tag", "")))
+
+        # 若完全找不到，按常见登录卡位置盲点（居中卡片）
+        if not click_points:
+            print("  · 无 DOM 目标，使用盲点坐标")
+            click_points = [
+                (960, 520, "blind"),
+                (900, 500, "blind"),
+                (920, 510, "blind"),
+                (880, 530, "blind"),
+                (940, 540, "blind"),
+            ]
+
+        for x, y, tag in click_points[:12]:
+            print(f"  · 点击 ({x},{y}) tag={tag}")
+            _cdp_click(sb, x, y)
+            time.sleep(0.15)
+            _xdotool_click(x, y)
+            time.sleep(0.7)
+            if _is_solved(sb):
+                print(f"✅ 通过（坐标 {x},{y}）")
                 return True
-        except Exception:
-            pass
 
-        # 2) 坐标点击（iframe / 文案左侧复选框）
-        try:
-            rect = sb.execute_script(_CLICK_TARGET_JS)
-            if rect:
-                # 多偏移尝试：左勾选区
-                offsets = [0, -8, 8, -16, 16]
-                for dx in offsets:
-                    x = int(rect["x"]) + dx
-                    y = int(rect["y"])
-                    print(f"  · xdotool click ({x},{y})")
-                    _xdotool_click(x, y)
-                    time.sleep(0.6)
-                    if sb.execute_script(_SOLVED_JS):
-                        print(f"✅ Turnstile 通过（xdotool）")
-                        return True
-        except Exception as e:
-            print(f"  · 坐标点击失败: {e}")
-
-        # 3) 点页面上的 Verify 文案
-        try:
-            for sel in [
-                'div:contains("Verify you are human")',
-                'span:contains("Verify you are human")',
-                'label:contains("Verify you are human")',
-            ]:
-                if sb.is_element_present(sel):
-                    sb.click(sel)
-                    print(f"  · 点击文案: {sel}")
-                    time.sleep(0.8)
-                    break
-        except Exception as e:
-            print(f"  · 文案点击: {e}")
-
-        # 每次尝试后多等一会儿（CF 需要时间出 token）
-        for w in range(20):
+        # C. 再等 token
+        for w in range(18):
             time.sleep(0.5)
-            try:
-                if sb.execute_script(_SOLVED_JS):
-                    print(f"✅ Turnstile 通过（等待中，第 {attempt + 1} 次）")
-                    return True
-            except Exception:
-                pass
-            # 中途再 expand 一次
-            if w == 8:
+            if _is_solved(sb):
+                print(f"✅ 通过（等待中 attempt={attempt + 1}）")
+                return True
+            if w == 6:
                 try:
                     sb.execute_script(_EXPAND_JS)
                 except Exception:
                     pass
 
         print(f"⚠️ 第 {attempt + 1} 次未通过")
-        # 下一轮前再 expand
-        try:
-            sb.execute_script(_EXPAND_JS)
-        except Exception:
-            pass
-        time.sleep(0.5)
+        if attempt in (2, 5, 8):
+            shot(sb, f"ts_try_{attempt + 1}.png", f"Turnstile 第{attempt + 1}次", push=False)
 
     print("❌ Turnstile 多次失败")
     return False
 
 
-# ---------- 登录 ----------
 def login(sb) -> bool:
     print(f"🌐 打开登录页: {LOGIN_URL}")
     sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=6)
@@ -477,21 +478,16 @@ def login(sb) -> bool:
 
     time.sleep(2)
 
-    # 提交后若才出盾
     try:
         need = False
         try:
-            if sb.execute_script(_EXISTS_JS) and not sb.execute_script(_SOLVED_JS):
+            if sb.execute_script(_EXISTS_JS) and not _is_solved(sb):
                 need = True
         except Exception:
             pass
         src = (sb.get_page_source() or "").lower()
-        if "verify you are human" in src:
-            try:
-                if not sb.execute_script(_SOLVED_JS):
-                    need = True
-            except Exception:
-                need = True
+        if "verify you are human" in src and not _is_solved(sb):
+            need = True
         if need:
             print("🔐 提交后出现 Turnstile，开始处理...")
             if not handle_turnstile(sb):
@@ -527,7 +523,7 @@ def login(sb) -> bool:
 
         if "/auth/login" in url:
             try:
-                if sb.execute_script(_EXISTS_JS) and not sb.execute_script(_SOLVED_JS):
+                if sb.execute_script(_EXISTS_JS) and not _is_solved(sb):
                     print("⏳ 仍在登录页且 Turnstile 未完成，再处理...")
                     handle_turnstile(sb)
                     try:
@@ -551,7 +547,6 @@ def login(sb) -> bool:
     return False
 
 
-# ---------- 开机 ----------
 def check_and_power_on(sb) -> None:
     print(f"\n🖥️ 服务器页: {SERVER_URL}")
     sb.open(SERVER_URL)
@@ -583,7 +578,6 @@ def check_and_power_on(sb) -> None:
     shot(sb, "no_start.png", "⚠️ 未找到开机按钮", push=True)
 
 
-# ---------- 续期扫描 ----------
 def do_renew(sb) -> None:
     print("\n🔄 扫描续期入口...")
     pages = [
@@ -604,7 +598,6 @@ def do_renew(sb) -> None:
             time.sleep(4)
             safe_name = url.rstrip("/").split("/")[-1] or "home"
             shot(sb, f"scan_{safe_name}.png", f"扫描 {url}", push=False)
-
             try:
                 items = sb.execute_script(
                     """
@@ -614,8 +607,7 @@ def do_renew(sb) -> None:
                         return r.width > 0 && r.height > 0;
                       })
                       .map(el => (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' '))
-                      .filter(t => t && t.length < 80)
-                      .slice(0, 40);
+                      .filter(t => t && t.length < 80).slice(0, 40);
                     """
                 )
                 print("🧭 可点击:")
@@ -650,16 +642,11 @@ def do_renew(sb) -> None:
         except Exception as e:
             print(f"⚠️ {url}: {e}")
 
-    print("⚠️ 未找到续期按钮（可能靠 Discord 邀请/Boost）")
-    send_tg(
-        "ℹ️",
-        "未找到面板内续期按钮",
-        "请对照截图可点击文案，或确认是否需 Discord 邀请/Boost",
-    )
+    print("⚠️ 未找到续期按钮")
+    send_tg("ℹ️", "未找到面板内续期按钮", "可能需 Discord 邀请/Boost")
     shot(sb, "no_renew.png", "ℹ️ 未找到续期按钮")
 
 
-# ---------- 主流程 ----------
 def main() -> None:
     print("#" * 36)
     print("  Meowlix FreeGP Auto Renew")
@@ -681,7 +668,6 @@ def main() -> None:
         locale_code="en",
     ) as sb:
         try:
-            # 窗口尽量大，方便 xdotool 坐标
             try:
                 sb.set_window_size(1920, 1080)
             except Exception:
@@ -701,7 +687,7 @@ def main() -> None:
         except Exception as e:
             print(f"\n❌ 异常: {e}")
             try:
-                shot(sb, "error.png", f"❌ 脚本异常: {str(e)[:200]}")
+                shot(sb, "error.png", f"❌ {str(e)[:200]}")
             except Exception:
                 pass
             send_tg("❌", "脚本异常", str(e)[:200])
