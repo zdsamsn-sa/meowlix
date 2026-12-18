@@ -30,7 +30,7 @@ LOGIN_URL = f"{BASE_URL}/auth/login"
 IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
 PROXY_SERVER = os.environ.get("PROXY_SERVER", "http://127.0.0.1:1081").strip()
 
-# ---------- Turnstile（若有） ----------
+# ---------- Turnstile / 填表 JS ----------
 _EXPAND_JS = """
 (function() {
     var ts = document.querySelector('input[name="cf-turnstile-response"]');
@@ -118,6 +118,7 @@ return (function(email, password) {
 """
 
 
+# ---------- Telegram ----------
 def send_tg(icon: str, title: str, detail: str = "") -> None:
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         print("ℹ️ 未配置 TG，跳过推送")
@@ -174,9 +175,12 @@ def shot(sb, name: str, caption: str = "", push: bool = True) -> str:
         return ""
 
 
+# ---------- 填表 ----------
 def fill_login_form(sb, email: str, password: str) -> bool:
     if not email or not password:
+        print(f"❌ 环境变量为空 EMAIL={bool(email)} PASSWORD={bool(password)}")
         return False
+
     try:
         result = sb.execute_script(_FILL_JS, email, password)
         print(f"📝 JS 填写: {result}")
@@ -184,6 +188,7 @@ def fill_login_form(sb, email: str, password: str) -> bool:
             fe = str(result.get("filledEmail") or "")
             if fe and fe not in ("undefined", "null"):
                 return True
+            print(f"⚠️ filledEmail 异常: {fe!r}，改用 SB type")
     except Exception as e:
         print(f"⚠️ JS 填表: {e}")
 
@@ -198,6 +203,7 @@ def fill_login_form(sb, email: str, password: str) -> bool:
         try:
             if sb.is_element_present(sel):
                 sb.click(sel)
+                time.sleep(0.2)
                 try:
                     sb.clear(sel)
                 except Exception:
@@ -207,9 +213,11 @@ def fill_login_form(sb, email: str, password: str) -> bool:
                 break
         except Exception:
             continue
+
     try:
         if sb.is_element_present("input[type='password']"):
             sb.click("input[type='password']")
+            time.sleep(0.2)
             try:
                 sb.clear("input[type='password']")
             except Exception:
@@ -222,37 +230,91 @@ def fill_login_form(sb, email: str, password: str) -> bool:
     return False
 
 
+# ---------- Turnstile ----------
 def handle_turnstile(sb) -> bool:
+    print("🔍 处理 Cloudflare Turnstile...")
+    time.sleep(1.5)
+
     try:
-        if not sb.execute_script(_EXISTS_JS):
-            print("ℹ️ 无 Turnstile")
+        exists = sb.execute_script(_EXISTS_JS)
+    except Exception:
+        exists = False
+    src = (sb.get_page_source() or "").lower()
+    if not exists and "verify you are human" not in src and "cf-turnstile" not in src:
+        print("ℹ️ 无 Turnstile 控件")
+        return True
+
+    try:
+        if sb.execute_script(_SOLVED_JS):
+            print("✅ 已静默通过")
             return True
     except Exception:
-        return True
-    print("🔍 处理 Turnstile...")
-    if sb.execute_script(_SOLVED_JS):
-        return True
+        pass
+
     for _ in range(3):
         try:
             sb.execute_script(_EXPAND_JS)
         except Exception:
             pass
-        time.sleep(0.3)
-    for attempt in range(6):
-        if sb.execute_script(_SOLVED_JS):
-            print(f"✅ Turnstile 通过")
-            return True
+        time.sleep(0.4)
+
+    for attempt in range(8):
+        try:
+            if sb.execute_script(_SOLVED_JS):
+                print(f"✅ Turnstile 通过（第 {attempt} 次后）")
+                return True
+        except Exception:
+            pass
+
+        print(f"🖱️ 第 {attempt + 1} 次 uc_gui_click_captcha...")
         try:
             sb.uc_gui_click_captcha()
         except Exception as e:
-            print(f"⚠️ captcha click: {e}")
-        for _ in range(12):
+            print(f"⚠️ uc_gui_click_captcha: {e}")
+            try:
+                rect = sb.execute_script(
+                    """
+                (function(){
+                    var f = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+                    var el = f || document.querySelector('.cf-turnstile, [data-sitekey]');
+                    if (!el) return null;
+                    var r = el.getBoundingClientRect();
+                    return {x: Math.round(r.x + 28), y: Math.round(r.y + r.height/2)};
+                })()
+                """
+                )
+                if rect:
+                    x, y = int(rect["x"]), int(rect["y"])
+                    print(f"  兜底 xdotool ({x},{y})")
+                    subprocess.run(
+                        ["xdotool", "mousemove", "--sync", str(x), str(y)],
+                        timeout=3,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    time.sleep(0.15)
+                    subprocess.run(
+                        ["xdotool", "click", "1"],
+                        timeout=2,
+                        stderr=subprocess.DEVNULL,
+                    )
+            except Exception as e2:
+                print(f"  兜底失败: {e2}")
+
+        for _ in range(16):
             time.sleep(0.5)
-            if sb.execute_script(_SOLVED_JS):
-                return True
+            try:
+                if sb.execute_script(_SOLVED_JS):
+                    print(f"✅ Turnstile 通过（第 {attempt + 1} 次）")
+                    return True
+            except Exception:
+                pass
+        print(f"⚠️ 第 {attempt + 1} 次未通过")
+
+    print("❌ Turnstile 多次失败")
     return False
 
 
+# ---------- 登录 ----------
 def login(sb) -> bool:
     print(f"🌐 打开登录页: {LOGIN_URL}")
     sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=5)
@@ -260,7 +322,7 @@ def login(sb) -> bool:
 
     for i in range(20):
         if sb.is_element_present("input[type='password']"):
-            print(f"✅ 密码框出现（{i+1}s）")
+            print(f"✅ 密码框出现（{i + 1}s）")
             break
         time.sleep(1)
     else:
@@ -270,10 +332,34 @@ def login(sb) -> bool:
         shot(sb, "login_no_form.png", "❌ 填表失败")
         return False
     print("✅ 已填账号密码")
-    time.sleep(1)
+    time.sleep(1.5)
 
-    handle_turnstile(sb)
+    # 填表后等待延迟出现的 Turnstile
+    print("⏳ 等待可能出现的 Turnstile...")
+    ts_found = False
+    for i in range(10):
+        try:
+            if sb.execute_script(_EXISTS_JS):
+                ts_found = True
+                print(f"✅ 检测到 Turnstile（填表后 {i + 1}s）")
+                break
+        except Exception:
+            pass
+        src = (sb.get_page_source() or "").lower()
+        if "verify you are human" in src or "cf-turnstile" in src:
+            ts_found = True
+            print(f"✅ 页面出现 Verify you are human（{i + 1}s）")
+            break
+        time.sleep(1)
 
+    if ts_found:
+        if not handle_turnstile(sb):
+            shot(sb, "login_turnstile_fail.png", "❌ Turnstile 失败")
+            return False
+    else:
+        print("ℹ️ 填表后仍无 Turnstile，继续提交")
+
+    print("🖱️ 提交登录...")
     clicked = False
     for text in ["Sign in", "Login", "Log in", "登录"]:
         try:
@@ -283,8 +369,8 @@ def login(sb) -> bool:
                 print(f"✅ 点击: {text}")
                 clicked = True
                 break
-        except Exception:
-            continue
+        except Exception as e:
+            print(f"  点按钮失败 {text}: {e}")
     if not clicked:
         try:
             sb.press_keys("input[type='password']", "\n")
@@ -292,26 +378,84 @@ def login(sb) -> bool:
         except Exception:
             pass
 
-    for _ in range(25):
+    time.sleep(2)
+
+    # 提交后若才弹出 Turnstile，再过一次
+    try:
+        need = False
+        try:
+            if sb.execute_script(_EXISTS_JS) and not sb.execute_script(_SOLVED_JS):
+                need = True
+        except Exception:
+            pass
+        src = (sb.get_page_source() or "").lower()
+        if "verify you are human" in src:
+            try:
+                if not sb.execute_script(_SOLVED_JS):
+                    need = True
+            except Exception:
+                need = True
+        if need:
+            print("🔐 提交后出现 Turnstile，开始处理...")
+            if not handle_turnstile(sb):
+                shot(sb, "login_turnstile_after_submit.png", "❌ 提交后 Turnstile 失败")
+                return False
+            for text in ["Sign in", "Login", "Log in"]:
+                try:
+                    btn = f'button:contains("{text}")'
+                    if sb.is_element_present(btn):
+                        sb.click(btn)
+                        print(f"✅ 过盾后再次点击: {text}")
+                        break
+                except Exception:
+                    continue
+    except Exception as e:
+        print(f"⚠️ 提交后 Turnstile 检查: {e}")
+
+    print("⏳ 等待登录成功...")
+    for _ in range(28):
         time.sleep(1)
         url = (sb.get_current_url() or "").lower()
         src = (sb.get_page_source() or "").lower()
-        if "invalid" in src and ("credential" in src or "password" in src):
-            shot(sb, "login_bad.png", "❌ 账号密码错误")
+
+        # 仅匹配明确错误文案（避免 password 误判）
+        if (
+            "invalid credentials" in src
+            or "incorrect password" in src
+            or "invalid email or password" in src
+            or "these credentials do not match" in src
+        ):
+            print("❌ 账号或密码错误")
+            shot(sb, "login_bad.png", "❌ Invalid credentials")
             return False
+
         if "/auth/login" in url:
+            try:
+                if sb.execute_script(_EXISTS_JS) and not sb.execute_script(_SOLVED_JS):
+                    print("⏳ 仍在登录页且 Turnstile 未完成，再处理...")
+                    handle_turnstile(sb)
+                    try:
+                        if sb.is_element_present('button:contains("Sign in")'):
+                            sb.click('button:contains("Sign in")')
+                    except Exception:
+                        pass
+            except Exception:
+                pass
             continue
-        if any(k in url for k in ("/server", "/account", "/dashboard")) or "sign out" in src or "logout" in src:
+
+        if any(k in url for k in ("/server", "/account", "/dashboard")):
             print(f"✅ 登录成功: {sb.get_current_url()}")
             return True
-        if "sign in" not in src and "password" not in src:
-            print(f"✅ 可能已登录: {sb.get_current_url()}")
+        if any(k in src for k in ("sign out", "logout", "dashboard", "your servers")):
+            print(f"✅ 登录成功: {sb.get_current_url()}")
             return True
 
-    shot(sb, "login_failed.png", "❌ 登录失败")
+    print(f"❌ 登录超时: {sb.get_current_url()}")
+    shot(sb, "login_failed.png", "❌ 登录超时")
     return False
 
 
+# ---------- 开机 ----------
 def check_and_power_on(sb) -> None:
     print(f"\n🖥️ 服务器页: {SERVER_URL}")
     sb.open(SERVER_URL)
@@ -343,8 +487,8 @@ def check_and_power_on(sb) -> None:
     shot(sb, "no_start.png", "⚠️ 未找到开机按钮", push=True)
 
 
+# ---------- 续期扫描 ----------
 def do_renew(sb) -> None:
-    """扫描 Overview 及相邻页的续期相关按钮（需按你面板真实文案微调）"""
     print("\n🔄 扫描续期入口...")
     pages = [
         SERVER_URL,
@@ -353,8 +497,16 @@ def do_renew(sb) -> None:
         f"{BASE_URL}/account",
     ]
     keywords = [
-        "Renew", "Extend", "Claim", "Keep alive", "Add time",
-        "续期", "延长", "领取", "Boost", "Invite",
+        "Renew",
+        "Extend",
+        "Claim",
+        "Keep alive",
+        "Add time",
+        "续期",
+        "延长",
+        "领取",
+        "Boost",
+        "Invite",
     ]
 
     for url in pages:
@@ -362,15 +514,20 @@ def do_renew(sb) -> None:
             print(f"📄 {url}")
             sb.open(url)
             time.sleep(4)
-            shot(sb, f"scan_{url.rstrip('/').split('/')[-1]}.png", f"扫描 {url}", push=False)
+            safe_name = url.rstrip("/").split("/")[-1] or "home"
+            shot(sb, f"scan_{safe_name}.png", f"扫描 {url}", push=False)
 
             try:
                 items = sb.execute_script(
                     """
                     return Array.from(document.querySelectorAll('button, a, [role="button"]'))
-                      .filter(el => { const r = el.getBoundingClientRect(); return r.width>0 && r.height>0; })
-                      .map(el => (el.innerText||el.textContent||'').trim().replace(/\\s+/g,' '))
-                      .filter(t => t && t.length < 80).slice(0, 40);
+                      .filter(el => {
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0;
+                      })
+                      .map(el => (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' '))
+                      .filter(t => t && t.length < 80)
+                      .slice(0, 40);
                     """
                 )
                 print("🧭 可点击:")
@@ -414,22 +571,33 @@ def do_renew(sb) -> None:
     shot(sb, "no_renew.png", "ℹ️ 未找到续期按钮")
 
 
+# ---------- 主流程 ----------
 def main() -> None:
     print("#" * 36)
     print("  Meowlix FreeGP Auto Renew")
     print("#" * 36)
+
     if not EMAIL or not PASSWORD:
-        print("❌ 设置 EMAIL / PASSWORD")
+        print("❌ 请设置 Secrets: EMAIL / PASSWORD")
         raise SystemExit(1)
 
     proxy = PROXY_SERVER if IS_PROXY and PROXY_SERVER else None
     print(f"🔗 代理: {proxy}" if proxy else "🌐 直连")
 
-    with SB(uc=True, test=True, headed=True, headless=False, proxy=proxy, locale_code="en") as sb:
+    with SB(
+        uc=True,
+        test=True,
+        headed=True,
+        headless=False,
+        proxy=proxy,
+        locale_code="en",
+    ) as sb:
         try:
             if not login(sb):
+                print("\n❌ 登录失败")
                 send_tg("❌", "登录失败", "")
                 raise SystemExit(1)
+
             send_tg("✅", "登录成功", "")
             check_and_power_on(sb)
             do_renew(sb)
@@ -437,9 +605,9 @@ def main() -> None:
         except SystemExit:
             raise
         except Exception as e:
-            print(f"❌ {e}")
+            print(f"\n❌ 异常: {e}")
             try:
-                shot(sb, "error.png", f"❌ {e}")
+                shot(sb, "error.png", f"❌ 脚本异常: {str(e)[:200]}")
             except Exception:
                 pass
             send_tg("❌", "脚本异常", str(e)[:200])
