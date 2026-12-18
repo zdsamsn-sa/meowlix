@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Meowlix FreeGP 自动登录 / 开机 / 续期扫描
+面板: https://freegp.meowlix.cc
+服务器示例: /server/1161ba23/overview
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import time
+import subprocess
+
+import requests
+from seleniumbase import SB
+
+# ---------- 配置 ----------
+EMAIL = os.environ.get("EMAIL", "").strip()
+PASSWORD = os.environ.get("PASSWORD", "").strip()
+SERVER_ID = os.environ.get("SERVER_ID", "1161ba23").strip()
+TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
+TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
+
+BASE_URL = "https://freegp.meowlix.cc"
+SERVER_URL = f"{BASE_URL}/server/{SERVER_ID}/overview"
+LOGIN_URL = f"{BASE_URL}/auth/login"
+
+IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
+PROXY_SERVER = os.environ.get("PROXY_SERVER", "http://127.0.0.1:1081").strip()
+
+# ---------- Turnstile（若有） ----------
+_EXPAND_JS = """
+(function() {
+    var ts = document.querySelector('input[name="cf-turnstile-response"]');
+    if (!ts) return 'no-turnstile';
+    var el = ts;
+    for (var i = 0; i < 20; i++) {
+        el = el.parentElement;
+        if (!el) break;
+        var s = window.getComputedStyle(el);
+        if (s.overflow === 'hidden' || s.overflowX === 'hidden' || s.overflowY === 'hidden')
+            el.style.overflow = 'visible';
+        el.style.minWidth = 'max-content';
+    }
+    document.querySelectorAll('iframe').forEach(function(f){
+        if (f.src && f.src.includes('challenges.cloudflare.com')) {
+            f.style.width = '300px'; f.style.height = '65px';
+            f.style.minWidth = '300px';
+            f.style.visibility = 'visible'; f.style.opacity = '1';
+        }
+    });
+    return 'done';
+})()
+"""
+
+_EXISTS_JS = """
+(function(){
+    return document.querySelector('input[name="cf-turnstile-response"]') !== null;
+})()
+"""
+
+_SOLVED_JS = """
+(function(){
+    var i = document.querySelector('input[name="cf-turnstile-response"]');
+    return !!(i && i.value && i.value.length > 20);
+})()
+"""
+
+_FILL_JS = """
+return (function(email, password) {
+    const all = Array.from(document.querySelectorAll('input'));
+    const visible = all.filter(el => {
+        const t = (el.type || 'text').toLowerCase();
+        if (['hidden','submit','button','checkbox','radio','file'].includes(t)) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+    });
+    function setVal(el, val) {
+        const setter = Object.getOwnPropertyDescriptor(
+            window.HTMLInputElement.prototype, 'value'
+        ).set;
+        el.focus();
+        if (setter) setter.call(el, val);
+        else el.value = val;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+        el.dispatchEvent(new Event('blur', { bubbles: true }));
+    }
+    let emailEl = null, pwdEl = null;
+    for (const el of visible) {
+        const t = (el.type || '').toLowerCase();
+        const ph = (el.placeholder || '').toLowerCase();
+        const n = (el.name || '').toLowerCase();
+        if (t === 'password') { pwdEl = el; continue; }
+        if (t === 'email' || ph.includes('email') || ph.includes('user') ||
+            n.includes('email') || n.includes('user')) emailEl = el;
+    }
+    if (!emailEl) {
+        for (const el of visible) {
+            const t = (el.type || 'text').toLowerCase();
+            if (t === 'text' || t === 'email' || t === '') { emailEl = el; break; }
+        }
+    }
+    if (!emailEl || !pwdEl) {
+        return { ok: false, email: !!emailEl, password: !!pwdEl };
+    }
+    setVal(emailEl, email);
+    setVal(pwdEl, password);
+    return {
+        ok: true,
+        filledEmail: String(emailEl.value || ''),
+        filledPwdLen: (password || '').length
+    };
+})(arguments[0], arguments[1]);
+"""
+
+
+def send_tg(icon: str, title: str, detail: str = "") -> None:
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        print("ℹ️ 未配置 TG，跳过推送")
+        return
+    ts = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 8 * 3600))
+    masked = EMAIL
+    if "@" in EMAIL:
+        n, d = EMAIL.split("@", 1)
+        masked = f"{n[:2]}****{n[-2:]}@{d}" if len(n) > 4 else EMAIL
+    text = (
+        f"🚀 Meowlix FreeGP 通知\n\n"
+        f"{icon} {title}\n"
+        f"👤 账户: {masked}\n"
+        f"🖥️ 服务器: {SERVER_ID}\n"
+        f"⏱️ 时间: {ts}\n"
+        f"{detail}"
+    )
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
+            json={"chat_id": TG_CHAT_ID, "text": text},
+            timeout=15,
+        )
+        print("📩 TG 成功" if r.status_code == 200 else f"⚠️ TG 失败: {r.text[:200]}")
+    except Exception as e:
+        print(f"⚠️ TG 异常: {e}")
+
+
+def send_tg_photo(path: str, caption: str = "") -> None:
+    if not TG_BOT_TOKEN or not TG_CHAT_ID or not path or not os.path.isfile(path):
+        return
+    try:
+        with open(path, "rb") as f:
+            r = requests.post(
+                f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto",
+                data={"chat_id": TG_CHAT_ID, "caption": (caption or path)[:1000]},
+                files={"photo": f},
+                timeout=60,
+            )
+        print(f"📸 截图已推送: {path}" if r.status_code == 200 else f"⚠️ 截图失败: {r.text[:120]}")
+    except Exception as e:
+        print(f"⚠️ 截图推送异常: {e}")
+
+
+def shot(sb, name: str, caption: str = "", push: bool = True) -> str:
+    try:
+        sb.save_screenshot(name)
+        print(f"📷 截图: {name}")
+        if push:
+            send_tg_photo(name, caption or name)
+        return name
+    except Exception as e:
+        print(f"⚠️ 截图失败 {name}: {e}")
+        return ""
+
+
+def fill_login_form(sb, email: str, password: str) -> bool:
+    if not email or not password:
+        return False
+    try:
+        result = sb.execute_script(_FILL_JS, email, password)
+        print(f"📝 JS 填写: {result}")
+        if result and result.get("ok"):
+            fe = str(result.get("filledEmail") or "")
+            if fe and fe not in ("undefined", "null"):
+                return True
+    except Exception as e:
+        print(f"⚠️ JS 填表: {e}")
+
+    for sel in [
+        'input[placeholder*="email" i]',
+        'input[placeholder*="Username" i]',
+        'input[type="email"]',
+        'input[type="text"]',
+        'input[name="username"]',
+        'input[name="email"]',
+    ]:
+        try:
+            if sb.is_element_present(sel):
+                sb.click(sel)
+                try:
+                    sb.clear(sel)
+                except Exception:
+                    pass
+                sb.type(sel, email)
+                print(f"✅ type 邮箱: {sel}")
+                break
+        except Exception:
+            continue
+    try:
+        if sb.is_element_present("input[type='password']"):
+            sb.click("input[type='password']")
+            try:
+                sb.clear("input[type='password']")
+            except Exception:
+                pass
+            sb.type("input[type='password']", password)
+            print("✅ type 密码")
+            return True
+    except Exception as e:
+        print(f"⚠️ 填密码: {e}")
+    return False
+
+
+def handle_turnstile(sb) -> bool:
+    try:
+        if not sb.execute_script(_EXISTS_JS):
+            print("ℹ️ 无 Turnstile")
+            return True
+    except Exception:
+        return True
+    print("🔍 处理 Turnstile...")
+    if sb.execute_script(_SOLVED_JS):
+        return True
+    for _ in range(3):
+        try:
+            sb.execute_script(_EXPAND_JS)
+        except Exception:
+            pass
+        time.sleep(0.3)
+    for attempt in range(6):
+        if sb.execute_script(_SOLVED_JS):
+            print(f"✅ Turnstile 通过")
+            return True
+        try:
+            sb.uc_gui_click_captcha()
+        except Exception as e:
+            print(f"⚠️ captcha click: {e}")
+        for _ in range(12):
+            time.sleep(0.5)
+            if sb.execute_script(_SOLVED_JS):
+                return True
+    return False
+
+
+def login(sb) -> bool:
+    print(f"🌐 打开登录页: {LOGIN_URL}")
+    sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=5)
+    time.sleep(3)
+
+    for i in range(20):
+        if sb.is_element_present("input[type='password']"):
+            print(f"✅ 密码框出现（{i+1}s）")
+            break
+        time.sleep(1)
+    else:
+        shot(sb, "login_wait.png", "⚠️ 等待登录表单超时")
+
+    if not fill_login_form(sb, EMAIL, PASSWORD):
+        shot(sb, "login_no_form.png", "❌ 填表失败")
+        return False
+    print("✅ 已填账号密码")
+    time.sleep(1)
+
+    handle_turnstile(sb)
+
+    clicked = False
+    for text in ["Sign in", "Login", "Log in", "登录"]:
+        try:
+            btn = f'button:contains("{text}")'
+            if sb.is_element_present(btn):
+                sb.click(btn)
+                print(f"✅ 点击: {text}")
+                clicked = True
+                break
+        except Exception:
+            continue
+    if not clicked:
+        try:
+            sb.press_keys("input[type='password']", "\n")
+            print("⌨️ 回车提交")
+        except Exception:
+            pass
+
+    for _ in range(25):
+        time.sleep(1)
+        url = (sb.get_current_url() or "").lower()
+        src = (sb.get_page_source() or "").lower()
+        if "invalid" in src and ("credential" in src or "password" in src):
+            shot(sb, "login_bad.png", "❌ 账号密码错误")
+            return False
+        if "/auth/login" in url:
+            continue
+        if any(k in url for k in ("/server", "/account", "/dashboard")) or "sign out" in src or "logout" in src:
+            print(f"✅ 登录成功: {sb.get_current_url()}")
+            return True
+        if "sign in" not in src and "password" not in src:
+            print(f"✅ 可能已登录: {sb.get_current_url()}")
+            return True
+
+    shot(sb, "login_failed.png", "❌ 登录失败")
+    return False
+
+
+def check_and_power_on(sb) -> None:
+    print(f"\n🖥️ 服务器页: {SERVER_URL}")
+    sb.open(SERVER_URL)
+    time.sleep(5)
+    shot(sb, "server_page.png", "🖥️ 服务器 Overview")
+
+    src = (sb.get_page_source() or "").lower()
+    offline = any(k in src for k in ("offline", "stopped", "installing", "离线"))
+    online = any(k in src for k in ("online", "running", "starting", "在线"))
+    print(f"状态启发式 online={online} offline={offline}")
+
+    if online and not offline:
+        print("✅ 在线，跳过开机")
+        return
+
+    for name in ["Start", "Power On", "开机", "Start Server"]:
+        try:
+            sel = f'button:contains("{name}")'
+            if sb.is_element_visible(sel, timeout=2):
+                sb.click(sel)
+                print(f"✅ 开机: {name}")
+                time.sleep(6)
+                shot(sb, "after_start.png", f"⚡ 已点开机 {name}")
+                send_tg("⚡", "已尝试开机", name)
+                return
+        except Exception:
+            continue
+    print("⚠️ 未找到 Start 按钮")
+    shot(sb, "no_start.png", "⚠️ 未找到开机按钮", push=True)
+
+
+def do_renew(sb) -> None:
+    """扫描 Overview 及相邻页的续期相关按钮（需按你面板真实文案微调）"""
+    print("\n🔄 扫描续期入口...")
+    pages = [
+        SERVER_URL,
+        f"{BASE_URL}/server/{SERVER_ID}",
+        f"{BASE_URL}/",
+        f"{BASE_URL}/account",
+    ]
+    keywords = [
+        "Renew", "Extend", "Claim", "Keep alive", "Add time",
+        "续期", "延长", "领取", "Boost", "Invite",
+    ]
+
+    for url in pages:
+        try:
+            print(f"📄 {url}")
+            sb.open(url)
+            time.sleep(4)
+            shot(sb, f"scan_{url.rstrip('/').split('/')[-1]}.png", f"扫描 {url}", push=False)
+
+            try:
+                items = sb.execute_script(
+                    """
+                    return Array.from(document.querySelectorAll('button, a, [role="button"]'))
+                      .filter(el => { const r = el.getBoundingClientRect(); return r.width>0 && r.height>0; })
+                      .map(el => (el.innerText||el.textContent||'').trim().replace(/\\s+/g,' '))
+                      .filter(t => t && t.length < 80).slice(0, 40);
+                    """
+                )
+                print("🧭 可点击:")
+                for t in items or []:
+                    print(f"   - {t!r}")
+            except Exception:
+                pass
+
+            for name in keywords:
+                for tag in ("button", "a"):
+                    sel = f'{tag}:contains("{name}")'
+                    try:
+                        if sb.is_element_present(sel):
+                            sb.click(sel)
+                            print(f"✅ 点击: {name}")
+                            time.sleep(3)
+                            handle_turnstile(sb)
+                            for conf in ["Confirm", "OK", "Yes", "Continue", "确认"]:
+                                try:
+                                    csel = f'button:contains("{conf}")'
+                                    if sb.is_element_visible(csel, timeout=1):
+                                        sb.click(csel)
+                                        break
+                                except Exception:
+                                    pass
+                            time.sleep(4)
+                            shot(sb, "after_renew.png", f"✅ 已点 {name}")
+                            send_tg("✅", "续期相关操作", f"{name} @ {url}")
+                            return
+                    except Exception:
+                        continue
+        except Exception as e:
+            print(f"⚠️ {url}: {e}")
+
+    print("⚠️ 未找到续期按钮（免费机可能靠 Discord 邀请/Boost 续时长）")
+    send_tg(
+        "ℹ️",
+        "未找到面板内续期按钮",
+        "请对照截图中的可点击文案，或确认是否需在 Discord 完成邀请/Boost",
+    )
+    shot(sb, "no_renew.png", "ℹ️ 未找到续期按钮")
+
+
+def main() -> None:
+    print("#" * 36)
+    print("  Meowlix FreeGP Auto Renew")
+    print("#" * 36)
+    if not EMAIL or not PASSWORD:
+        print("❌ 设置 EMAIL / PASSWORD")
+        raise SystemExit(1)
+
+    proxy = PROXY_SERVER if IS_PROXY and PROXY_SERVER else None
+    print(f"🔗 代理: {proxy}" if proxy else "🌐 直连")
+
+    with SB(uc=True, test=True, headed=True, headless=False, proxy=proxy, locale_code="en") as sb:
+        try:
+            if not login(sb):
+                send_tg("❌", "登录失败", "")
+                raise SystemExit(1)
+            send_tg("✅", "登录成功", "")
+            check_and_power_on(sb)
+            do_renew(sb)
+            print("\n✅ 流程结束")
+        except SystemExit:
+            raise
+        except Exception as e:
+            print(f"❌ {e}")
+            try:
+                shot(sb, "error.png", f"❌ {e}")
+            except Exception:
+                pass
+            send_tg("❌", "脚本异常", str(e)[:200])
+            raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
