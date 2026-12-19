@@ -13,33 +13,54 @@ jobs:
       actions: write
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
       - name: 安装依赖
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk
-          pip install -U pip && pip install -r requirements.txt
-      - name: 代理（可选）
+          pip install -U pip
+          pip install -r requirements.txt
+
+      - name: 代理（可选，失败则直连）
         continue-on-error: true
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
         run: |
-          if [ -n "$NODE_LINK" ]; then
-            bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh) || true
+          if [ -z "$NODE_LINK" ]; then
+            echo "未配置 NODE_LINK，使用直连"
+            echo "IS_PROXY=false" >> $GITHUB_ENV
+            exit 0
+          fi
+          set +e
+          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
+          RC=$?
+          set -e
+          # 只有本地 1081 真正在听才启用代理
+          if ss -lnt 2>/dev/null | grep -q ':1081 ' || netstat -lnt 2>/dev/null | grep -q ':1081 '; then
+            echo "代理端口 1081 可用"
             echo "IS_PROXY=true" >> $GITHUB_ENV
             echo "PROXY_SERVER=http://127.0.0.1:1081" >> $GITHUB_ENV
+          else
+            echo "⚠️ 代理启动失败或端口未监听，改用直连 (setup rc=$RC)"
+            echo "IS_PROXY=false" >> $GITHUB_ENV
           fi
-      - name: 运行
+
+      - name: 运行续期
         env:
           EMAIL: ${{ secrets.EMAIL }}
           PASSWORD: ${{ secrets.PASSWORD }}
           SERVER_ID: ${{ secrets.SERVER_ID }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          IS_PROXY: ${{ env.IS_PROXY }}
+          PROXY_SERVER: ${{ env.PROXY_SERVER }}
         run: |
           xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 app.py
+
       - name: 上传截图
         if: always()
         uses: actions/upload-artifact@v4
