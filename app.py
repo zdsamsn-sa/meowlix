@@ -59,19 +59,35 @@ _EXISTS_JS = """
     for (var i = 0; i < ifr.length; i++) {
         if ((ifr[i].src || '').indexOf('challenges.cloudflare.com') !== -1) return true;
     }
+    var body = (document.body && document.body.innerText) || '';
+    if (body.indexOf('Verify you are human') !== -1) return true;
+    if (body.indexOf('Success!') !== -1) return true;
     return false;
 })()
 """
 
+# 关键：token 或页面出现 Success! 都算通过
 _SOLVED_JS = """
 (function(){
     var i = document.querySelector('input[name="cf-turnstile-response"]');
     if (i && i.value && String(i.value).length > 20) return true;
+
+    // Meowlix / CF 过盾后 UI 显示 Success!
+    var body = (document.body && document.body.innerText) || '';
+    if (body.indexOf('Success!') !== -1) return true;
+
+    var nodes = document.querySelectorAll('div, span, label, p');
+    for (var n = 0; n < nodes.length; n++) {
+        var t = (nodes[n].innerText || nodes[n].textContent || '').trim();
+        if (t === 'Success!' || t === 'Success') return true;
+    }
+
+    // data-state
+    if (document.querySelector('[data-state="success"]')) return true;
     return false;
 })()
 """
 
-# 返回所有可能点击目标（viewport 坐标）
 _TARGETS_JS = """
 (function(){
     var out = [];
@@ -99,7 +115,7 @@ _TARGETS_JS = """
     });
     document.querySelectorAll('div, span, label').forEach(function(el){
         var t = (el.innerText || el.textContent || '').trim().toLowerCase();
-        if (t === 'verify you are human' || t.indexOf('verify you are human') === 0)
+        if (t.indexOf('verify you are human') !== -1 || t.indexOf('success') !== -1)
             add(el, 'label');
     });
     return out;
@@ -204,7 +220,6 @@ def shot(sb, name: str, caption: str = "", push: bool = True) -> str:
 
 def _xdotool_click(x: int, y: int) -> None:
     try:
-        # 先点一下窗口保证焦点
         subprocess.run(
             ["xdotool", "mousemove", "--sync", str(x), str(y)],
             timeout=3,
@@ -217,7 +232,6 @@ def _xdotool_click(x: int, y: int) -> None:
 
 
 def _cdp_click(sb, x: int, y: int) -> None:
-    """用 Chrome DevTools 协议发真实鼠标事件"""
     try:
         sb.driver.execute_cdp_cmd(
             "Input.dispatchMouseEvent",
@@ -309,33 +323,56 @@ def _is_solved(sb) -> bool:
         return False
 
 
+def _debug_token(sb) -> None:
+    try:
+        info = sb.execute_script(
+            """
+            (function(){
+                var i = document.querySelector('input[name="cf-turnstile-response"]');
+                var body = (document.body && document.body.innerText) || '';
+                return {
+                    hasInput: !!i,
+                    valLen: i && i.value ? String(i.value).length : 0,
+                    hasSuccessText: body.indexOf('Success!') !== -1,
+                    hasVerifyText: body.indexOf('Verify you are human') !== -1
+                };
+            })()
+            """
+        )
+        print(f"  · token 调试: {info}")
+    except Exception as e:
+        print(f"  · token 调试失败: {e}")
+
+
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile...")
-    time.sleep(2)
+    time.sleep(1.5)
 
     try:
         exists = sb.execute_script(_EXISTS_JS)
     except Exception:
         exists = False
     src = (sb.get_page_source() or "").lower()
-    if not exists and "verify you are human" not in src and "cf-turnstile" not in src:
+    if not exists and "verify you are human" not in src and "success!" not in src and "cf-turnstile" not in src:
         print("ℹ️ 无 Turnstile 控件")
         return True
 
     if _is_solved(sb):
-        print("✅ 已静默通过")
+        print("✅ 已通过（Success! 或 token）")
+        _debug_token(sb)
         return True
 
-    for _ in range(5):
+    for _ in range(4):
         try:
             sb.execute_script(_EXPAND_JS)
         except Exception:
             pass
-        time.sleep(0.4)
+        time.sleep(0.35)
 
-    for attempt in range(12):
+    for attempt in range(10):
         if _is_solved(sb):
-            print(f"✅ Turnstile 通过（第 {attempt} 次前）")
+            print(f"✅ Turnstile 通过（第 {attempt} 次前检测）")
+            _debug_token(sb)
             return True
 
         print(f"🖱️ 第 {attempt + 1} 次尝试过盾...")
@@ -343,7 +380,6 @@ def handle_turnstile(sb) -> bool:
             sb.execute_script(_EXPAND_JS)
         except Exception:
             pass
-        time.sleep(0.3)
 
         # A. SeleniumBase
         try:
@@ -352,66 +388,85 @@ def handle_turnstile(sb) -> bool:
         except Exception as e:
             print(f"  · uc_gui_click_captcha: {e}")
 
-        time.sleep(1.0)
+        time.sleep(1.2)
         if _is_solved(sb):
-            print("✅ 通过（uc）")
+            print("✅ 通过（uc 后检测到 Success!/token）")
+            _debug_token(sb)
             return True
+        _debug_token(sb)
 
-        # B. 枚举目标 + 多点点击
+        # B. 坐标
         targets = []
         try:
             targets = sb.execute_script(_TARGETS_JS) or []
         except Exception as e:
             print(f"  · 取目标失败: {e}")
-        print(f"  · 找到 {len(targets)} 个候选区域: {targets}")
+        print(f"  · 找到 {len(targets)} 个候选区域")
 
         click_points = []
         for t in targets:
-            # 复选框一般在左侧
             click_points.append((t["x"] + 15, t["cy"], t.get("tag", "")))
             click_points.append((t["x"] + 25, t["cy"], t.get("tag", "")))
             click_points.append((t["cx"], t["cy"], t.get("tag", "")))
-            click_points.append((t["x"] + 12, t["y"] + t["h"] // 2, t.get("tag", "")))
 
-        # 若完全找不到，按常见登录卡位置盲点（居中卡片）
         if not click_points:
-            print("  · 无 DOM 目标，使用盲点坐标")
+            # 登录卡片中部偏下（Success/Verify 区域附近）
             click_points = [
+                (960, 480, "blind"),
+                (960, 500, "blind"),
                 (960, 520, "blind"),
                 (900, 500, "blind"),
                 (920, 510, "blind"),
-                (880, 530, "blind"),
-                (940, 540, "blind"),
             ]
 
-        for x, y, tag in click_points[:12]:
+        for x, y, tag in click_points[:8]:
+            if _is_solved(sb):
+                print("✅ 通过（点击循环中）")
+                return True
             print(f"  · 点击 ({x},{y}) tag={tag}")
             _cdp_click(sb, x, y)
-            time.sleep(0.15)
+            time.sleep(0.12)
             _xdotool_click(x, y)
-            time.sleep(0.7)
+            time.sleep(0.8)
             if _is_solved(sb):
                 print(f"✅ 通过（坐标 {x},{y}）")
+                _debug_token(sb)
                 return True
 
-        # C. 再等 token
-        for w in range(18):
+        for w in range(16):
             time.sleep(0.5)
             if _is_solved(sb):
                 print(f"✅ 通过（等待中 attempt={attempt + 1}）")
+                _debug_token(sb)
                 return True
-            if w == 6:
-                try:
-                    sb.execute_script(_EXPAND_JS)
-                except Exception:
-                    pass
 
         print(f"⚠️ 第 {attempt + 1} 次未通过")
         if attempt in (2, 5, 8):
             shot(sb, f"ts_try_{attempt + 1}.png", f"Turnstile 第{attempt + 1}次", push=False)
 
+    # 最后再查一次：截图已是 Success 时仍应返回 True
+    if _is_solved(sb):
+        print("✅ 最终检测：已通过")
+        return True
     print("❌ Turnstile 多次失败")
     return False
+
+
+def _click_sign_in(sb) -> None:
+    for text in ["Sign in", "Login", "Log in", "登录"]:
+        try:
+            btn = f'button:contains("{text}")'
+            if sb.is_element_present(btn):
+                sb.click(btn)
+                print(f"✅ 点击: {text}")
+                return
+        except Exception as e:
+            print(f"  点按钮失败 {text}: {e}")
+    try:
+        sb.press_keys("input[type='password']", "\n")
+        print("⌨️ 回车提交")
+    except Exception:
+        pass
 
 
 def login(sb) -> bool:
@@ -444,69 +499,51 @@ def login(sb) -> bool:
         except Exception:
             pass
         src = (sb.get_page_source() or "").lower()
-        if "verify you are human" in src or "cf-turnstile" in src:
+        if "verify you are human" in src or "cf-turnstile" in src or "success!" in src:
             ts_found = True
-            print(f"✅ 页面出现 Verify you are human（{i + 1}s）")
+            print(f"✅ 页面出现人机验证相关文案（{i + 1}s）")
             break
         time.sleep(1)
 
     if ts_found:
         if not handle_turnstile(sb):
-            shot(sb, "login_turnstile_fail.png", "❌ Turnstile 失败")
-            return False
+            # 再保险：有时 UI 已是 Success 但前面漏检
+            src = (sb.get_page_source() or "")
+            if "Success!" in src:
+                print("⚠️ 判定失败但页面有 Success!，按已通过继续")
+            else:
+                shot(sb, "login_turnstile_fail.png", "❌ Turnstile 失败")
+                return False
     else:
         print("ℹ️ 填表后仍无 Turnstile，继续提交")
 
     print("🖱️ 提交登录...")
-    clicked = False
-    for text in ["Sign in", "Login", "Log in", "登录"]:
-        try:
-            btn = f'button:contains("{text}")'
-            if sb.is_element_present(btn):
-                sb.click(btn)
-                print(f"✅ 点击: {text}")
-                clicked = True
-                break
-        except Exception as e:
-            print(f"  点按钮失败 {text}: {e}")
-    if not clicked:
-        try:
-            sb.press_keys("input[type='password']", "\n")
-            print("⌨️ 回车提交")
-        except Exception:
-            pass
-
+    _click_sign_in(sb)
     time.sleep(2)
 
+    # 提交后若又出盾
     try:
         need = False
+        src = (sb.get_page_source() or "").lower()
+        if "verify you are human" in src and "success!" not in src:
+            need = True
         try:
             if sb.execute_script(_EXISTS_JS) and not _is_solved(sb):
                 need = True
         except Exception:
             pass
-        src = (sb.get_page_source() or "").lower()
-        if "verify you are human" in src and not _is_solved(sb):
-            need = True
         if need:
-            print("🔐 提交后出现 Turnstile，开始处理...")
-            if not handle_turnstile(sb):
+            print("🔐 提交后需再过 Turnstile...")
+            if handle_turnstile(sb) or "Success!" in (sb.get_page_source() or ""):
+                _click_sign_in(sb)
+            else:
                 shot(sb, "login_turnstile_after_submit.png", "❌ 提交后 Turnstile 失败")
                 return False
-            for text in ["Sign in", "Login", "Log in"]:
-                try:
-                    btn = f'button:contains("{text}")'
-                    if sb.is_element_present(btn):
-                        sb.click(btn)
-                        print(f"✅ 过盾后再次点击: {text}")
-                        break
-                except Exception:
-                    continue
     except Exception as e:
-        print(f"⚠️ 提交后 Turnstile 检查: {e}")
+        print(f"⚠️ 提交后检查: {e}")
 
     print("⏳ 等待登录成功...")
-    for _ in range(28):
+    for _ in range(30):
         time.sleep(1)
         url = (sb.get_current_url() or "").lower()
         src = (sb.get_page_source() or "").lower()
@@ -522,17 +559,11 @@ def login(sb) -> bool:
             return False
 
         if "/auth/login" in url:
-            try:
-                if sb.execute_script(_EXISTS_JS) and not _is_solved(sb):
-                    print("⏳ 仍在登录页且 Turnstile 未完成，再处理...")
-                    handle_turnstile(sb)
-                    try:
-                        if sb.is_element_present('button:contains("Sign in")'):
-                            sb.click('button:contains("Sign in")')
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+            # 已在登录页但盾已 Success：再点一次登录
+            if "success!" in src:
+                print("⏳ 盾已 Success，再次点击 Sign in...")
+                _click_sign_in(sb)
+                time.sleep(2)
             continue
 
         if any(k in url for k in ("/server", "/account", "/dashboard")):
