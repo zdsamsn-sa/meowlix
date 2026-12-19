@@ -66,23 +66,17 @@ _EXISTS_JS = """
 })()
 """
 
-# 关键：token 或页面出现 Success! 都算通过
 _SOLVED_JS = """
 (function(){
     var i = document.querySelector('input[name="cf-turnstile-response"]');
     if (i && i.value && String(i.value).length > 20) return true;
-
-    // Meowlix / CF 过盾后 UI 显示 Success!
     var body = (document.body && document.body.innerText) || '';
     if (body.indexOf('Success!') !== -1) return true;
-
     var nodes = document.querySelectorAll('div, span, label, p');
     for (var n = 0; n < nodes.length; n++) {
         var t = (nodes[n].innerText || nodes[n].textContent || '').trim();
         if (t === 'Success!' || t === 'Success') return true;
     }
-
-    // data-state
     if (document.querySelector('[data-state="success"]')) return true;
     return false;
 })()
@@ -98,25 +92,21 @@ _TARGETS_JS = """
         if (r.bottom < 0 || r.top > (window.innerHeight||800)) return;
         out.push({
             tag: tag,
-            x: Math.round(r.left),
-            y: Math.round(r.top),
-            w: Math.round(r.width),
-            h: Math.round(r.height),
+            x: Math.round(r.left), y: Math.round(r.top),
+            w: Math.round(r.width), h: Math.round(r.height),
             cx: Math.round(r.left + r.width/2),
             cy: Math.round(r.top + r.height/2)
         });
     }
     document.querySelectorAll('iframe').forEach(function(f, idx){
-        if ((f.src || '').indexOf('challenges.cloudflare.com') !== -1)
-            add(f, 'iframe'+idx);
+        if ((f.src || '').indexOf('challenges.cloudflare.com') !== -1) add(f, 'iframe'+idx);
     });
     document.querySelectorAll('.cf-turnstile, [data-sitekey]').forEach(function(el, idx){
         add(el, 'widget'+idx);
     });
     document.querySelectorAll('div, span, label').forEach(function(el){
         var t = (el.innerText || el.textContent || '').trim().toLowerCase();
-        if (t.indexOf('verify you are human') !== -1 || t.indexOf('success') !== -1)
-            add(el, 'label');
+        if (t.indexOf('verify you are human') !== -1 || t.indexOf('success') !== -1) add(el, 'label');
     });
     return out;
 })()
@@ -158,7 +148,7 @@ return (function(email, password) {
             if (t === 'text' || t === 'email' || t === '') { emailEl = el; break; }
         }
     }
-    if (!emailEl || !pwdEl) return { ok: false, email: !!emailEl, password: !!pwdEl };
+    if (!emailEl || !pwdEl) return { ok: false, email: !!emailEl, password: !!pwdEl, visible: visible.length };
     setVal(emailEl, email);
     setVal(pwdEl, password);
     return { ok: true, filledEmail: String(emailEl.value || ''), filledPwdLen: (password || '').length };
@@ -222,8 +212,7 @@ def _xdotool_click(x: int, y: int) -> None:
     try:
         subprocess.run(
             ["xdotool", "mousemove", "--sync", str(x), str(y)],
-            timeout=3,
-            stderr=subprocess.DEVNULL,
+            timeout=3, stderr=subprocess.DEVNULL,
         )
         time.sleep(0.08)
         subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
@@ -240,26 +229,12 @@ def _cdp_click(sb, x: int, y: int) -> None:
         time.sleep(0.05)
         sb.driver.execute_cdp_cmd(
             "Input.dispatchMouseEvent",
-            {
-                "type": "mousePressed",
-                "x": x,
-                "y": y,
-                "button": "left",
-                "buttons": 1,
-                "clickCount": 1,
-            },
+            {"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1},
         )
         time.sleep(0.05)
         sb.driver.execute_cdp_cmd(
             "Input.dispatchMouseEvent",
-            {
-                "type": "mouseReleased",
-                "x": x,
-                "y": y,
-                "button": "left",
-                "buttons": 0,
-                "clickCount": 1,
-            },
+            {"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1},
         )
     except Exception as e:
         print(f"  CDP 点击异常: {e}")
@@ -334,7 +309,9 @@ def _debug_token(sb) -> None:
                     hasInput: !!i,
                     valLen: i && i.value ? String(i.value).length : 0,
                     hasSuccessText: body.indexOf('Success!') !== -1,
-                    hasVerifyText: body.indexOf('Verify you are human') !== -1
+                    hasVerifyText: body.indexOf('Verify you are human') !== -1,
+                    title: document.title || '',
+                    url: location.href
                 };
             })()
             """
@@ -381,7 +358,6 @@ def handle_turnstile(sb) -> bool:
         except Exception:
             pass
 
-        # A. SeleniumBase
         try:
             sb.uc_gui_click_captcha()
             print("  · uc_gui_click_captcha 已调用")
@@ -390,12 +366,11 @@ def handle_turnstile(sb) -> bool:
 
         time.sleep(1.2)
         if _is_solved(sb):
-            print("✅ 通过（uc 后检测到 Success!/token）")
+            print("✅ 通过（uc 后）")
             _debug_token(sb)
             return True
         _debug_token(sb)
 
-        # B. 坐标
         targets = []
         try:
             targets = sb.execute_script(_TARGETS_JS) or []
@@ -410,13 +385,9 @@ def handle_turnstile(sb) -> bool:
             click_points.append((t["cx"], t["cy"], t.get("tag", "")))
 
         if not click_points:
-            # 登录卡片中部偏下（Success/Verify 区域附近）
             click_points = [
-                (960, 480, "blind"),
-                (960, 500, "blind"),
-                (960, 520, "blind"),
-                (900, 500, "blind"),
-                (920, 510, "blind"),
+                (960, 480, "blind"), (960, 500, "blind"), (960, 520, "blind"),
+                (900, 500, "blind"), (920, 510, "blind"),
             ]
 
         for x, y, tag in click_points[:8]:
@@ -444,7 +415,6 @@ def handle_turnstile(sb) -> bool:
         if attempt in (2, 5, 8):
             shot(sb, f"ts_try_{attempt + 1}.png", f"Turnstile 第{attempt + 1}次", push=False)
 
-    # 最后再查一次：截图已是 Success 时仍应返回 True
     if _is_solved(sb):
         print("✅ 最终检测：已通过")
         return True
@@ -469,22 +439,56 @@ def _click_sign_in(sb) -> None:
         pass
 
 
-def login(sb) -> bool:
-    print(f"🌐 打开登录页: {LOGIN_URL}")
-    sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=6)
-    time.sleep(3)
-
-    for i in range(20):
+def _wait_login_form(sb, timeout: int = 30) -> bool:
+    for i in range(timeout):
         if sb.is_element_present("input[type='password']"):
             print(f"✅ 密码框出现（{i + 1}s）")
-            break
+            return True
+        # 有 Sign in 文案也算页面到了
+        src = (sb.get_page_source() or "").lower()
+        if "sign in" in src and "password" in src:
+            time.sleep(1)
+            if sb.is_element_present("input[type='password']"):
+                print(f"✅ 密码框出现（文案后 {i + 1}s）")
+                return True
         time.sleep(1)
+    return False
+
+
+def login(sb) -> bool:
+    print(f"🌐 打开登录页: {LOGIN_URL}")
+
+    # 最多 2 次打开（防止代理/网络抖动）
+    for open_try in range(2):
+        try:
+            sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=8)
+        except Exception as e:
+            print(f"⚠️ 打开异常: {e}")
+        time.sleep(4)
+
+        if _wait_login_form(sb, timeout=25):
+            break
+
+        print(f"⚠️ 第 {open_try + 1} 次未等到登录表单，重试打开...")
+        shot(sb, f"login_wait_{open_try + 1}.png", "⚠️ 等待登录表单", push=False)
+        try:
+            print(f"  当前 URL: {sb.get_current_url()}")
+            title = sb.get_title()
+            print(f"  标题: {title}")
+        except Exception:
+            pass
     else:
         shot(sb, "login_wait.png", "⚠️ 等待登录表单超时")
+        # 仍尝试继续，可能元素在但检测慢
 
     if not fill_login_form(sb, EMAIL, PASSWORD):
-        shot(sb, "login_no_form.png", "❌ 填表失败")
-        return False
+        # 再等一次、再填一次
+        print("⚠️ 首次填表失败，再等 5s 重试...")
+        time.sleep(5)
+        if not _wait_login_form(sb, timeout=10) or not fill_login_form(sb, EMAIL, PASSWORD):
+            shot(sb, "login_no_form.png", "❌ 填表失败（页面可能未加载）")
+            print("❌ 未找到邮箱/密码框，请检查代理是否可用或页面是否被墙")
+            return False
     print("✅ 已填账号密码")
     time.sleep(1.5)
 
@@ -507,9 +511,7 @@ def login(sb) -> bool:
 
     if ts_found:
         if not handle_turnstile(sb):
-            # 再保险：有时 UI 已是 Success 但前面漏检
-            src = (sb.get_page_source() or "")
-            if "Success!" in src:
+            if "Success!" in (sb.get_page_source() or ""):
                 print("⚠️ 判定失败但页面有 Success!，按已通过继续")
             else:
                 shot(sb, "login_turnstile_fail.png", "❌ Turnstile 失败")
@@ -521,7 +523,6 @@ def login(sb) -> bool:
     _click_sign_in(sb)
     time.sleep(2)
 
-    # 提交后若又出盾
     try:
         need = False
         src = (sb.get_page_source() or "").lower()
@@ -559,7 +560,6 @@ def login(sb) -> bool:
             return False
 
         if "/auth/login" in url:
-            # 已在登录页但盾已 Success：再点一次登录
             if "success!" in src:
                 print("⏳ 盾已 Success，再次点击 Sign in...")
                 _click_sign_in(sb)
@@ -687,8 +687,26 @@ def main() -> None:
         print("❌ 请设置 Secrets: EMAIL / PASSWORD")
         raise SystemExit(1)
 
-    proxy = PROXY_SERVER if IS_PROXY and PROXY_SERVER else None
-    print(f"🔗 代理: {proxy}" if proxy else "🌐 直连")
+    proxy = None
+    if IS_PROXY and PROXY_SERVER:
+        # 再确认本机端口，避免死代理
+        try:
+            import socket
+            host, port = "127.0.0.1", 1081
+            if "://" in PROXY_SERVER:
+                # http://127.0.0.1:1081
+                part = PROXY_SERVER.split("://", 1)[1]
+                if ":" in part:
+                    host, port_s = part.rsplit(":", 1)
+                    port = int(port_s.split("/")[0])
+            with socket.create_connection((host, port), timeout=2):
+                proxy = PROXY_SERVER
+                print(f"🔗 代理可用: {proxy}")
+        except Exception as e:
+            print(f"⚠️ 代理端口不可用 ({e})，改用直连")
+            proxy = None
+    else:
+        print("🌐 直连")
 
     with SB(
         uc=True,
